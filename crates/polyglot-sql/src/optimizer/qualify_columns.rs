@@ -1248,7 +1248,32 @@ fn qualify_columns_in_expression(
     let first_error: RefCell<Option<QualifyColumnsError>> = RefCell::new(None);
     let resolver_cell: RefCell<&mut Resolver> = RefCell::new(resolver);
 
-    let transformed = transform_in_scope(expr.clone(), |node| {
+    // `schema.f(x)` and `catalog.schema.f(x)` parse as a method call on a column. Where the scope shows that the
+    // receiver is no column, it is the function's namespace: the call is a function by its qualified name.
+    let called = transform_in_scope(expr.clone(), |node| match node {
+        Expression::MethodCall(call) => {
+            let namespace = match &call.this {
+                Expression::Column(receiver) => {
+                    function_namespace(receiver, scope, &mut resolver_cell.borrow_mut())
+                }
+                _ => None,
+            };
+            Ok::<_, crate::Error>(match namespace {
+                Some(mut name) => {
+                    let call = *call;
+                    name.push(call.method);
+                    Expression::Function(Box::new(crate::expressions::Function::qualified(
+                        name, call.args,
+                    )))
+                }
+                None => Expression::MethodCall(call),
+            })
+        }
+        _ => Ok(node),
+    })
+    .map_err(|err: crate::Error| QualifyColumnsError::CannotAutoJoin(err.to_string()))?;
+
+    let transformed = transform_in_scope(called, |node| {
         if first_error.borrow().is_some() {
             return Ok(node);
         }
@@ -1276,6 +1301,48 @@ fn qualify_columns_in_expression(
 
     *expr = transformed;
     Ok(())
+}
+
+/// The namespace a method call's receiver is, where it cannot be a column of this scope: `catalog.schema` whose
+/// first part names no source here or outside, or a single `schema` that no source has as a column while every
+/// source's columns are known. `None` where it may be a column.
+fn function_namespace(
+    receiver: &Column,
+    scope: &Scope,
+    resolver: &mut Resolver,
+) -> Option<Vec<Identifier>> {
+    if is_star_column(receiver) || receiver.join_mark {
+        return None;
+    }
+    let is_source = |name: &str, resolver: &Resolver| {
+        scope.sources.keys().any(|source| {
+            normalize_name(source, resolver.dialect, true, true)
+                == normalize_name(name, resolver.dialect, true, true)
+        }) || resolver.outer_source_exists(name)
+    };
+    if let Some(first) = &receiver.table {
+        if is_source(&first.name, resolver) {
+            return None;
+        }
+        return Some(vec![first.clone(), receiver.name.clone()]);
+    }
+    let name = &receiver.name.name;
+    if is_source(name, resolver)
+        || resolver.is_ambiguous(name)
+        || resolver.get_table(name).is_some()
+        || resolver.find_column_in_outer_scopes(name).is_some()
+    {
+        return None;
+    }
+    // a source whose columns are not known may hold this name
+    let sources: Vec<String> = scope.sources.keys().cloned().collect();
+    let all_known = !sources.is_empty()
+        && sources.iter().all(|source| {
+            resolver
+                .get_source_columns(source)
+                .is_ok_and(|columns| !columns.is_empty() && !columns.iter().any(|c| c == "*"))
+        });
+    all_known.then(|| vec![receiver.name.clone()])
 }
 
 fn qualify_single_column(

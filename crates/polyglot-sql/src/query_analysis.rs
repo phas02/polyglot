@@ -554,6 +554,9 @@ impl AnalysisSchemaInfo {
 
 struct NullabilityContext<'a> {
     lineage: RefCell<HashMap<*const Scope, ScopedLineage<'a>>>,
+    /// The scopes of the query indexed once; the lineage of each scope reads from it.
+    shared_lineage: std::cell::OnceCell<crate::lineage::SharedLineage<'a>>,
+    root: &'a Scope,
     output_types: RefCell<crate::optimizer::set_operation_types::OutputResolver>,
     schema: Option<&'a AnalysisSchemaInfo>,
     mapping_schema: Option<&'a MappingSchema>,
@@ -586,6 +589,8 @@ impl<'a> NullabilityContext<'a> {
     ) -> Self {
         let mut context = Self {
             lineage: RefCell::new(HashMap::new()),
+            shared_lineage: std::cell::OnceCell::new(),
+            root: scope,
             output_types: RefCell::new(crate::optimizer::set_operation_types::OutputResolver::new(
                 dialect,
             )),
@@ -1213,12 +1218,15 @@ fn projection_fact(
     let kind = transform_kind(inner);
     let mut lineage = nullability_context.lineage.borrow_mut();
     let prepared = lineage.entry(scope as *const Scope).or_insert_with(|| {
-        ScopedLineage::new(
-            scope.clone(),
-            &[],
-            dialect,
-            nullability_context.mapping_schema.map(|s| s as &dyn Schema),
-        )
+        let schema = nullability_context.mapping_schema.map(|s| s as &dyn Schema);
+        nullability_context
+            .shared_lineage
+            .get_or_init(|| {
+                crate::lineage::SharedLineage::new(nullability_context.root, dialect, schema)
+            })
+            .of(scope)
+            // a scope outside the query's own tree is read from a copy of it, as before
+            .unwrap_or_else(|| ScopedLineage::new(scope.clone(), &[], dialect, schema))
     });
     // A traced node whose leaves are constants has no upstream columns.
     let mut upstream = prepared

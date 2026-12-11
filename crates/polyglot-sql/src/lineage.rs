@@ -1308,7 +1308,7 @@ impl<'a> SharedLineage<'a> {
         ids.insert(scope as *const Scope, id);
     }
 
-    /// The lineage of one scope of the query, as `ScopedLineage::new(scope.clone(), &[], ..)` gives it; `None`
+    /// The lineage of one scope of the query, as `ScopedLineage::new(scope.clone(), &[], ..)` gave it; `None`
     /// for a scope that is not among those indexed.
     pub(crate) fn of(&self, scope: &Scope) -> Option<ScopedLineage<'a>> {
         let root = *self.ids.get(&(scope as *const Scope))?;

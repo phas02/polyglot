@@ -1224,9 +1224,9 @@ fn projection_fact(
             .get_or_init(|| {
                 crate::lineage::SharedLineage::new(nullability_context.root, dialect, schema)
             })
+            // only the query's own scope and the branches of its set operations are asked for
             .of(scope)
-            // a scope outside the query's own tree is read from a copy of it, as before
-            .unwrap_or_else(|| ScopedLineage::new(scope.clone(), &[], dialect, schema))
+            .expect("a scope of the analysed query")
     });
     // A traced node whose leaves are constants has no upstream columns.
     let mut upstream = prepared

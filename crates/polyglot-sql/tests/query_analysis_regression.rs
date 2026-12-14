@@ -1179,3 +1179,28 @@ fn column_uses_resolve_through_an_unnamed_set_operation_in_from() {
     );
     assert_eq!(stored, written);
 }
+
+/// DuckDB prints a lateral subquery without the word LATERAL, in every form, and takes it so.
+#[test]
+fn column_uses_resolve_a_duckdb_subquery_that_names_the_item_before_it() {
+    let written = stored_view_uses(
+        "SELECT x.k, l.u FROM s.a AS x, LATERAL (SELECT u FROM s.m AS y WHERE y.k = x.k) AS l",
+    );
+    assert_eq!(written, ["filter s.m.k resolved", "filter s.a.k resolved"]);
+    for stored in [
+        "SELECT x.k, l.u FROM s.a AS x , (SELECT u FROM s.m AS y WHERE (y.k = x.k)) AS l",
+        "SELECT x.k, l.u FROM (s.a AS x LEFT JOIN (SELECT u FROM s.m AS y WHERE (y.k = x.k)) AS l ON (true))",
+        "SELECT x.k, l.u FROM (s.a AS x CROSS JOIN (SELECT max(u) AS u FROM s.m AS y WHERE (y.k = x.k)) AS l)",
+    ] {
+        let uses: Vec<_> = stored_view_uses(stored)
+            .into_iter()
+            .filter(|used| used.starts_with("filter"))
+            .collect();
+        assert_eq!(uses, written, "{stored}");
+    }
+    // a subquery that names nothing outside reads as before
+    assert_eq!(
+        stored_view_uses("SELECT x.k, l.u FROM s.a AS x , (SELECT k, u FROM s.m WHERE (u > 1)) AS l WHERE (l.k = x.k)"),
+        ["filter s.m.k resolved", "filter s.a.k resolved", "filter s.m.u resolved"]
+    );
+}

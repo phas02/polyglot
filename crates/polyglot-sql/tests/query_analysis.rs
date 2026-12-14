@@ -1276,16 +1276,31 @@ fn analyze_query_column_uses_do_not_leak_ctes_or_non_lateral_sources() {
         leaked.references[0].reference.table.as_deref(),
         Some("customers")
     );
-    let analysis = column_use_analysis("SELECT o.id FROM orders o JOIN (SELECT id FROM customers WHERE id = o.id) c ON o.id = c.id", false);
-    let derived = analysis
-        .column_uses
-        .iter()
-        .find(|fact| fact.scope_path == "root.derived[0]")
+    // A derived table without LATERAL sees nothing of the query around it, except in DuckDB,
+    // which runs this query: there a subquery in FROM may name the items before it.
+    for (dialect, confidence) in [
+        (DialectType::PostgreSQL, ReferenceConfidence::Unknown),
+        (DialectType::DuckDB, ReferenceConfidence::Resolved),
+    ] {
+        let analysis = analyze_query(
+            "SELECT o.id FROM orders o JOIN (SELECT id FROM customers WHERE id = o.id) c ON o.id = c.id",
+            AnalyzeQueryOptions {
+                complexity_guard: None,
+                dialect,
+                schema: None,
+            },
+        )
         .unwrap();
-    assert_eq!(
-        derived.references[1].reference.confidence,
-        ReferenceConfidence::Unknown
-    );
+        let derived = analysis
+            .column_uses
+            .iter()
+            .find(|fact| fact.scope_path == "root.derived[0]")
+            .unwrap();
+        assert_eq!(
+            derived.references[1].reference.confidence, confidence,
+            "{dialect:?}"
+        );
+    }
 }
 
 #[test]

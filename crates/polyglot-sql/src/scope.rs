@@ -1028,7 +1028,11 @@ fn add_table_to_scope(
                 .unwrap_or_default();
 
             let mut derived_scope = scope.branch(subquery.this.clone(), ScopeType::DerivedTable);
-            if subquery.lateral {
+            // DuckDB lets a subquery in FROM name the items before it without the word LATERAL,
+            // and prints a stored view without it.
+            let implicit =
+                scope.dialect == Some(crate::DialectType::DuckDB) && !preceding_sources.is_empty();
+            if subquery.lateral || implicit {
                 derived_scope.is_lateral = true;
                 derived_scope.can_be_correlated = true;
                 derived_scope.lateral_sources = preceding_sources

@@ -207,6 +207,16 @@ fn is_lateral_source(expression: &Expression) -> bool {
     }
 }
 
+/// DuckDB lets a subquery in FROM name the items before it without the word
+/// LATERAL, and prints a stored view without it.
+fn implicit_lateral(expression: &Expression, dialect: Option<DialectType>) -> bool {
+    let mut inner = expression;
+    while let Expression::Paren(paren) = inner {
+        inner = &paren.this;
+    }
+    dialect == Some(DialectType::DuckDB) && matches!(inner, Expression::Subquery(_))
+}
+
 fn qualify_query_inner(
     mut expression: Expression,
     schema: &dyn Schema,
@@ -271,7 +281,7 @@ fn qualify_query_inner(
             let sources = std::mem::take(&mut from.expressions);
             for source in sources {
                 let mut visible_outer = outer.to_vec();
-                if is_lateral_source(&source) {
+                if is_lateral_source(&source) || implicit_lateral(&source, dialect) {
                     visible_outer.push(selected_reference_scope(&build_scope_for_dialect(
                         &Expression::Select(select.clone()),
                         &ctes,
@@ -286,6 +296,7 @@ fn qualify_query_inner(
         for mut join in joins {
             let mut visible_outer = outer.to_vec();
             if is_lateral_source(&join.this)
+                || implicit_lateral(&join.this, dialect)
                 || matches!(
                     join.kind,
                     JoinKind::Lateral

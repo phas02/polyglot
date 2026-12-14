@@ -1317,7 +1317,7 @@ fn qualify_columns_in_expression(
 /// The namespace a method call's receiver is, where it cannot be a column of this scope: `catalog.schema` whose
 /// first part names no source here or outside, or a single `schema` that no source has as a column while every
 /// source's columns are known. `None` where it may be a column.
-fn function_namespace(
+pub(crate) fn function_namespace(
     receiver: &Column,
     scope: &Scope,
     resolver: &mut Resolver,

@@ -846,11 +846,33 @@ impl<'schema> Collector<'schema> {
         frame: &Frame<'_, 'schema>,
         ancestors: &[&Frame<'_, 'schema>],
     ) {
-        let mut left = Vec::new();
-        if let Some(from) = &select.from {
-            left.extend(from.expressions.iter().filter_map(expression_source_name));
+        // `FROM (a JOIN b ...) JOIN c ...` is the same join as `FROM a JOIN b ... JOIN c ...`:
+        // qualification reads it so, and the keys of USING and NATURAL are found the same way.
+        let mut joins: Vec<&crate::expressions::Join> = select.joins.iter().collect();
+        let mut sources: Vec<&Expression> = select
+            .from
+            .iter()
+            .flat_map(|from| &from.expressions)
+            .collect();
+        while let [only] = sources[..] {
+            let mut inner = only;
+            while let Expression::Paren(paren) = inner {
+                inner = &paren.this;
+            }
+            let Expression::JoinedTable(joined) = inner else {
+                break;
+            };
+            if joined.alias.is_some() || !joined.lateral_views.is_empty() {
+                break;
+            }
+            joins = joined.joins.iter().chain(joins).collect();
+            sources = vec![&joined.left];
         }
-        for (index, join) in select.joins.iter().enumerate() {
+        let mut left: Vec<_> = sources
+            .into_iter()
+            .filter_map(expression_source_name)
+            .collect();
+        for (index, join) in joins.into_iter().enumerate() {
             let right = expression_source_name(&join.this);
             let natural = matches!(
                 join.kind,

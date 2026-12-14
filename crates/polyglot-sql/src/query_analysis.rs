@@ -461,6 +461,38 @@ fn name_derived_tables(expression: Expression, dialect: DialectType) -> Expressi
                 .flat_map(|from| &mut from.expressions);
             let joins = select.joins.iter_mut().map(|join| &mut join.this);
             for mut relation in from.chain(joins) {
+                // A set operation whose branches are in brackets stands in FROM as a
+                // bracket around the set operation, not as a subquery: it is the same
+                // derived table, and gets its name as one.
+                let mut inner = &*relation;
+                while let Expression::Paren(paren) = inner {
+                    inner = &paren.this;
+                }
+                if matches!(relation, Expression::Paren(_))
+                    && matches!(
+                        inner,
+                        Expression::Union(_) | Expression::Intersect(_) | Expression::Except(_)
+                    )
+                {
+                    *relation = Expression::Subquery(Box::new(crate::expressions::Subquery {
+                        this: inner.clone(),
+                        alias: Some(Identifier::new((next.borrow_mut())())),
+                        column_aliases: Vec::new(),
+                        alias_explicit_as: true,
+                        alias_keyword: None,
+                        order_by: None,
+                        limit: None,
+                        offset: None,
+                        distribute_by: None,
+                        sort_by: None,
+                        cluster_by: None,
+                        lateral: false,
+                        modifiers_inside: false,
+                        trailing_comments: Vec::new(),
+                        inferred_type: None,
+                    }));
+                    continue;
+                }
                 while let Expression::Paren(paren) = relation {
                     relation = &mut paren.this;
                 }

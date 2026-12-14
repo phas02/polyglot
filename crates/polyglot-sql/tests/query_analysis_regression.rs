@@ -1081,10 +1081,8 @@ fn worker_thread_can_analyze_set_operation() {
     assert_eq!(projections, 1);
 }
 
-/// DuckDB prints a stored view with every branch of a set operation in brackets. The joins and filters of
-/// such a branch resolve to its tables, as they do without the brackets.
-#[test]
-fn column_uses_resolve_inside_bracketed_set_operation_branches() {
+/// The columns that decide a query's rows, on three tables: `<context> <table>.<column> <confidence>`.
+fn stored_view_uses(sql: &str) -> Vec<String> {
     let schema: polyglot_sql::validation::ValidationSchema = serde_json::from_str(
         r#"{"tables":[
       {"name":"a","schema":"s","columns":[{"name":"k","type":"BIGINT"},{"name":"v","type":"BIGINT"},{"name":"g","type":"BIGINT"}]},
@@ -1092,31 +1090,36 @@ fn column_uses_resolve_inside_bracketed_set_operation_branches() {
       {"name":"m","schema":"s","columns":[{"name":"k","type":"BIGINT"},{"name":"u","type":"BIGINT"}]}]}"#,
     )
     .unwrap();
-    let uses = |sql: &str| -> Vec<String> {
-        let read = polyglot_sql::query_analysis::analyze_query(
-            sql,
-            polyglot_sql::query_analysis::AnalyzeQueryOptions {
-                complexity_guard: None,
-                dialect: polyglot_sql::DialectType::DuckDB,
-                schema: Some(schema.clone()),
-            },
-        )
-        .unwrap();
-        let read = serde_json::to_value(read).unwrap();
-        let mut found = Vec::new();
-        for used in read["columnUses"].as_array().unwrap() {
-            for reference in used["references"].as_array().unwrap() {
-                found.push(format!(
-                    "{} {}.{} {}",
-                    used["context"].as_str().unwrap(),
-                    reference["table"].as_str().unwrap(),
-                    reference["column"].as_str().unwrap(),
-                    reference["confidence"].as_str().unwrap()
-                ));
-            }
+    let read = polyglot_sql::query_analysis::analyze_query(
+        sql,
+        polyglot_sql::query_analysis::AnalyzeQueryOptions {
+            complexity_guard: None,
+            dialect: polyglot_sql::DialectType::DuckDB,
+            schema: Some(schema),
+        },
+    )
+    .unwrap();
+    let read = serde_json::to_value(read).unwrap();
+    let mut found = Vec::new();
+    for used in read["columnUses"].as_array().unwrap() {
+        for reference in used["references"].as_array().unwrap() {
+            found.push(format!(
+                "{} {}.{} {}",
+                used["context"].as_str().unwrap(),
+                reference["table"].as_str().unwrap_or("?"),
+                reference["column"].as_str().unwrap(),
+                reference["confidence"].as_str().unwrap()
+            ));
         }
-        found
-    };
+    }
+    found
+}
+
+/// DuckDB prints a stored view with every branch of a set operation in brackets. The joins and filters of
+/// such a branch resolve to its tables, as they do without the brackets.
+#[test]
+fn column_uses_resolve_inside_bracketed_set_operation_branches() {
+    let uses = stored_view_uses;
     let written = uses(
         "SELECT x.k, y.u FROM s.a AS x LEFT JOIN s.m AS y ON x.k = y.k WHERE x.g <> 1 \
          UNION ALL SELECT d.k, d.v FROM s.b AS d WHERE d.v > 3",
@@ -1132,6 +1135,46 @@ fn column_uses_resolve_inside_bracketed_set_operation_branches() {
             "join s.m.k resolved",
             "filter s.a.g resolved",
             "filter s.b.v resolved"
+        ]
+    );
+    assert_eq!(stored, written);
+}
+
+/// DuckDB prints a join inside brackets in FROM. The keys of USING and NATURAL are found there.
+#[test]
+fn column_uses_find_using_and_natural_keys_in_a_bracketed_join() {
+    let using = stored_view_uses("SELECT x.k, y.u FROM (s.a AS x LEFT JOIN s.m AS y USING (k))");
+    assert_eq!(
+        using,
+        stored_view_uses("SELECT x.k, y.u FROM s.a AS x LEFT JOIN s.m AS y USING (k)")
+    );
+    assert_eq!(using, ["join s.a.k resolved", "join s.m.k resolved"]);
+    let natural = stored_view_uses("SELECT k, v FROM (s.a AS x NATURAL INNER JOIN s.b AS y)");
+    assert_eq!(
+        natural,
+        stored_view_uses("SELECT k, v FROM s.a AS x NATURAL INNER JOIN s.b AS y")
+    );
+    assert_eq!(natural.len(), 4);
+}
+
+/// A set operation in FROM without an alias, as DuckDB prints it: what the outer query groups by and what
+/// the branches filter on resolve to the tables.
+#[test]
+fn column_uses_resolve_through_an_unnamed_set_operation_in_from() {
+    let stored = stored_view_uses(
+        "SELECT g, sum(v) AS t FROM ((SELECT g, v FROM s.a WHERE (k > 1)) UNION ALL \
+         (SELECT 0 AS g, v FROM s.b WHERE (k > 2))) GROUP BY g",
+    );
+    let written = stored_view_uses(
+        "SELECT g, sum(v) AS t FROM (SELECT g, v FROM s.a WHERE k > 1 UNION ALL \
+         SELECT 0 AS g, v FROM s.b WHERE k > 2) GROUP BY g",
+    );
+    assert_eq!(
+        written,
+        [
+            "group s.a.g resolved",
+            "filter s.a.k resolved",
+            "filter s.b.k resolved"
         ]
     );
     assert_eq!(stored, written);

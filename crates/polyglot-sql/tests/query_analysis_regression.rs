@@ -1204,3 +1204,66 @@ fn column_uses_resolve_a_duckdb_subquery_that_names_the_item_before_it() {
         ["filter s.m.k resolved", "filter s.a.k resolved", "filter s.m.u resolved"]
     );
 }
+
+/// The columns each output column's value comes from: `<name> <table>.<column>`.
+fn stored_view_values(sql: &str) -> Vec<String> {
+    let schema: polyglot_sql::validation::ValidationSchema = serde_json::from_str(
+        r#"{"tables":[
+      {"name":"a","schema":"s","columns":[{"name":"k","type":"BIGINT"},{"name":"v","type":"BIGINT"},{"name":"g","type":"BIGINT"}]},
+      {"name":"b","schema":"s","columns":[{"name":"k","type":"BIGINT"},{"name":"v","type":"BIGINT"}]},
+      {"name":"m","schema":"s","columns":[{"name":"k","type":"BIGINT"},{"name":"u","type":"BIGINT"}]}]}"#,
+    )
+    .unwrap();
+    let read = polyglot_sql::query_analysis::analyze_query(
+        sql,
+        polyglot_sql::query_analysis::AnalyzeQueryOptions {
+            complexity_guard: None,
+            dialect: polyglot_sql::DialectType::DuckDB,
+            schema: Some(schema),
+        },
+    )
+    .unwrap();
+    let read = serde_json::to_value(read).unwrap();
+    let mut found = Vec::new();
+    for projection in read["projections"].as_array().unwrap() {
+        for source in projection["upstream"].as_array().unwrap() {
+            found.push(format!(
+                "{} {}.{}",
+                projection["name"].as_str().unwrap(),
+                source["table"].as_str().unwrap_or("?"),
+                source["column"].as_str().unwrap_or("?")
+            ));
+        }
+    }
+    found.sort();
+    found
+}
+
+/// DuckDB prints `SELECT * FROM (a UNION ALL b) AS t` with each branch in brackets. The star is the
+/// columns of the set operation, and a subquery of that form sees the item before it.
+#[test]
+fn a_named_set_operation_with_bracketed_branches_is_a_derived_table() {
+    let written = stored_view_values(
+        "SELECT * FROM (SELECT k, v FROM s.a UNION ALL SELECT k, v FROM s.b) AS t",
+    );
+    assert_eq!(written, ["k s.a.k", "k s.b.k", "v s.a.v", "v s.b.v"]);
+    assert_eq!(
+        stored_view_values(
+            "SELECT * FROM ((SELECT k, v FROM s.a) UNION ALL (SELECT k, v FROM s.b)) AS t"
+        ),
+        written
+    );
+    let lateral = stored_view_uses(
+        "SELECT x.k, t.u FROM s.a AS x , ((SELECT y.u FROM s.m AS y WHERE (y.k = x.k)) UNION ALL \
+         (SELECT z.v FROM s.b AS z WHERE (z.k = x.k))) AS t",
+    );
+    assert_eq!(
+        lateral,
+        [
+            "filter s.m.k resolved",
+            "filter s.a.k resolved",
+            "filter s.b.k resolved",
+            "filter s.a.k resolved"
+        ]
+    );
+}

@@ -462,13 +462,18 @@ fn name_derived_tables(expression: Expression, dialect: DialectType) -> Expressi
             let joins = select.joins.iter_mut().map(|join| &mut join.this);
             for mut relation in from.chain(joins) {
                 // A set operation whose branches are in brackets stands in FROM as a
-                // bracket around the set operation, not as a subquery: it is the same
-                // derived table, and gets its name as one.
-                let mut inner = &*relation;
+                // bracket around the set operation, under an alias node where it has a
+                // name, not as a subquery: it is the same derived table, and is read as one.
+                let (named, mut inner) = match &*relation {
+                    Expression::Alias(alias) => (Some(alias), &alias.this),
+                    other => (None, other),
+                };
+                let mut bracketed = false;
                 while let Expression::Paren(paren) = inner {
                     inner = &paren.this;
+                    bracketed = true;
                 }
-                if matches!(relation, Expression::Paren(_))
+                if bracketed
                     && matches!(
                         inner,
                         Expression::Union(_) | Expression::Intersect(_) | Expression::Except(_)
@@ -476,8 +481,13 @@ fn name_derived_tables(expression: Expression, dialect: DialectType) -> Expressi
                 {
                     *relation = Expression::Subquery(Box::new(crate::expressions::Subquery {
                         this: inner.clone(),
-                        alias: Some(Identifier::new((next.borrow_mut())())),
-                        column_aliases: Vec::new(),
+                        alias: Some(match named {
+                            Some(alias) => alias.alias.clone(),
+                            None => Identifier::new((next.borrow_mut())()),
+                        }),
+                        column_aliases: named
+                            .map(|alias| alias.column_aliases.clone())
+                            .unwrap_or_default(),
                         alias_explicit_as: true,
                         alias_keyword: None,
                         order_by: None,

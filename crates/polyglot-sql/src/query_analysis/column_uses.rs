@@ -385,6 +385,24 @@ impl<'schema> Collector<'schema> {
                     continue;
                 }
             }
+            // `schema.f(x)` parses as a method call on a column `schema`. Where the scope
+            // shows that it is the function's namespace, as qualification reads it, only
+            // the arguments are columns.
+            if let Expression::MethodCall(call) = node {
+                if let Expression::Column(receiver) = &call.this {
+                    let mut resolver = Resolver::new(&frame.selected, self.schema, false);
+                    if crate::optimizer::qualify_columns::function_namespace(
+                        receiver,
+                        &frame.selected,
+                        &mut resolver,
+                    )
+                    .is_some()
+                    {
+                        pending.extend(call.args.iter().rev().map(|argument| (argument, 1)));
+                        continue;
+                    }
+                }
+            }
             if let Expression::Column(column) = node {
                 if column.name.name != "*" {
                     references.extend(self.column(column, context, frame, ancestors, outputs));

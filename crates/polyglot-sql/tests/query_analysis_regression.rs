@@ -1323,3 +1323,12 @@ fn a_named_set_operation_with_bracketed_branches_is_a_derived_table() {
         ]
     );
 }
+
+/// A function called by its schema in a filter: its arguments are the columns, its schema is none.
+#[test]
+fn column_uses_read_a_function_called_by_its_schema() {
+    assert_eq!(
+        stored_view_uses("SELECT k, o.sm(v, g) AS s FROM s.a WHERE (o.sm(k, 1) > 2)"),
+        ["filter s.a.k resolved"]
+    );
+}

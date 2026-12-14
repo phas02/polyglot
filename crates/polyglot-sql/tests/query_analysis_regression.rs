@@ -1080,3 +1080,59 @@ fn worker_thread_can_analyze_set_operation() {
         .unwrap();
     assert_eq!(projections, 1);
 }
+
+/// DuckDB prints a stored view with every branch of a set operation in brackets. The joins and filters of
+/// such a branch resolve to its tables, as they do without the brackets.
+#[test]
+fn column_uses_resolve_inside_bracketed_set_operation_branches() {
+    let schema: polyglot_sql::validation::ValidationSchema = serde_json::from_str(
+        r#"{"tables":[
+      {"name":"a","schema":"s","columns":[{"name":"k","type":"BIGINT"},{"name":"v","type":"BIGINT"},{"name":"g","type":"BIGINT"}]},
+      {"name":"b","schema":"s","columns":[{"name":"k","type":"BIGINT"},{"name":"v","type":"BIGINT"}]},
+      {"name":"m","schema":"s","columns":[{"name":"k","type":"BIGINT"},{"name":"u","type":"BIGINT"}]}]}"#,
+    )
+    .unwrap();
+    let uses = |sql: &str| -> Vec<String> {
+        let read = polyglot_sql::query_analysis::analyze_query(
+            sql,
+            polyglot_sql::query_analysis::AnalyzeQueryOptions {
+                complexity_guard: None,
+                dialect: polyglot_sql::DialectType::DuckDB,
+                schema: Some(schema.clone()),
+            },
+        )
+        .unwrap();
+        let read = serde_json::to_value(read).unwrap();
+        let mut found = Vec::new();
+        for used in read["columnUses"].as_array().unwrap() {
+            for reference in used["references"].as_array().unwrap() {
+                found.push(format!(
+                    "{} {}.{} {}",
+                    used["context"].as_str().unwrap(),
+                    reference["table"].as_str().unwrap(),
+                    reference["column"].as_str().unwrap(),
+                    reference["confidence"].as_str().unwrap()
+                ));
+            }
+        }
+        found
+    };
+    let written = uses(
+        "SELECT x.k, y.u FROM s.a AS x LEFT JOIN s.m AS y ON x.k = y.k WHERE x.g <> 1 \
+         UNION ALL SELECT d.k, d.v FROM s.b AS d WHERE d.v > 3",
+    );
+    let stored = uses(
+        "(SELECT x.k, y.u FROM (s.a AS x LEFT JOIN s.m AS y ON ((x.k = y.k))) WHERE (x.g != 1)) \
+         UNION ALL (SELECT d.k, d.v FROM s.b AS d WHERE (d.v > 3))",
+    );
+    assert_eq!(
+        written,
+        [
+            "join s.a.k resolved",
+            "join s.m.k resolved",
+            "filter s.a.g resolved",
+            "filter s.b.v resolved"
+        ]
+    );
+    assert_eq!(stored, written);
+}

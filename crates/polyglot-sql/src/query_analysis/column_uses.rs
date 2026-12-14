@@ -162,6 +162,14 @@ impl<'schema> Collector<'schema> {
                 } else {
                     child
                 };
+                // Qualification writes a branch in brackets, `(SELECT ...)`, as
+                // `SELECT * FROM (SELECT ...) AS _0`. The branch as written pairs
+                // with the query inside that wrapper, which has its sources.
+                let qualified = if kind == "branches" {
+                    wrapped_branch(child, qualified).unwrap_or(qualified)
+                } else {
+                    qualified
+                };
                 let is_filter = kind == "branches"
                     && (filter_branch
                         || (index == 1
@@ -943,6 +951,26 @@ impl<'schema> Collector<'schema> {
             left.extend(right);
         }
     }
+}
+
+/// The scope of a bracketed set-operation branch inside the wrapper that
+/// qualification puts around it: the wrapper's only source is a derived
+/// table the written branch does not name.
+fn wrapped_branch<'a>(original: &Scope, qualified: &'a Scope) -> Option<&'a Scope> {
+    if !matches!(
+        original.expression,
+        Expression::Subquery(_) | Expression::Paren(_)
+    ) {
+        return None;
+    }
+    let [(name, source)] = qualified.sources.iter().collect::<Vec<_>>()[..] else {
+        return None;
+    };
+    let [inner] = &qualified.derived_table_scopes[..] else {
+        return None;
+    };
+    (source.kind == SourceKind::DerivedTable && !original.sources.contains_key(name))
+        .then_some(inner)
 }
 
 fn query_boundary(expression: &Expression) -> bool {

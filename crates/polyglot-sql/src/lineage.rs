@@ -21,6 +21,7 @@ use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 
 /// The ordered output description of a query.
@@ -1262,12 +1263,70 @@ struct CteTraceKey {
     depth: usize,
 }
 
+/// The scopes of one query, indexed once for the lineage of any scope among them.
+///
+/// `ScopedLineage::new` takes a scope by value, and a scope owns a copy of its part of the query with every
+/// scope below it. A lineage per scope made from a copy of that scope therefore copies a nested query once per
+/// level: for a chain of n set operations that is of the order n^3 nodes. Here the root is copied once and each
+/// scope below it is addressed by its place in that one index.
+#[cfg(feature = "generate")]
+pub(crate) struct SharedLineage<'a> {
+    context: Rc<LineageScopeContext<'a>>,
+    ids: HashMap<*const Scope, ScopeId>,
+    dialect: DialectType,
+}
+
+#[cfg(feature = "generate")]
+impl<'a> SharedLineage<'a> {
+    pub(crate) fn new(root: &Scope, dialect: DialectType, schema: Option<&'a dyn Schema>) -> Self {
+        let (mut context, _) = LineageScopeContext::from_scope(root.clone(), schema);
+        context.conservative = true;
+        context.cte_traces = Some(RefCell::new(HashMap::new()));
+        let mut ids = HashMap::new();
+        Self::number(root, &mut ids);
+        debug_assert_eq!(ids.len(), context.scopes.len());
+        Self {
+            context: Rc::new(context),
+            ids,
+            dialect,
+        }
+    }
+
+    /// The ids `LineageScopeContext::insert_scope` gives the scopes of a copy of `scope`: the same walk, on
+    /// the scopes as the caller holds them.
+    fn number(scope: &Scope, ids: &mut HashMap<*const Scope, ScopeId>) {
+        for child in scope
+            .subquery_scopes
+            .iter()
+            .chain(&scope.derived_table_scopes)
+            .chain(&scope.cte_scopes)
+            .chain(&scope.union_scopes)
+        {
+            Self::number(child, ids);
+        }
+        let id = ScopeId(ids.len());
+        ids.insert(scope as *const Scope, id);
+    }
+
+    /// The lineage of one scope of the query, as `ScopedLineage::new(scope.clone(), &[], ..)` gave it; `None`
+    /// for a scope that is not among those indexed.
+    pub(crate) fn of(&self, scope: &Scope) -> Option<ScopedLineage<'a>> {
+        let root = *self.ids.get(&(scope as *const Scope))?;
+        Some(ScopedLineage {
+            context: Rc::clone(&self.context),
+            root,
+            ctes: self.context.indexed(root).cte_scopes.clone(),
+            dialect: Some(self.dialect),
+        })
+    }
+}
+
 /// Reuse the lineage resolver for analysis of non-output column occurrences.
 /// The caller selects the lexical owner and checks ambiguous/open sources first.
 /// This keeps CTE, derived-table, virtual-source and set-operation tracing shared
 /// with projection lineage, without manufacturing SELECT projections.
 pub(crate) struct ScopedLineage<'a> {
-    context: LineageScopeContext<'a>,
+    context: Rc<LineageScopeContext<'a>>,
     root: ScopeId,
     ctes: Vec<ScopeId>,
     dialect: Option<DialectType>,
@@ -1286,7 +1345,7 @@ impl<'a> ScopedLineage<'a> {
         let prepared = prepare_lineage_expression(sql, schema, dialect, schema.is_some())?;
         let (context, root) = LineageScopeContext::from_scope(build_scope(&prepared), schema);
         Ok(Self {
-            context,
+            context: Rc::new(context),
             root,
             ctes: Vec::new(),
             dialect,
@@ -1296,7 +1355,10 @@ impl<'a> ScopedLineage<'a> {
     /// OpenLineage consumes terminal fields and branch metadata, not copies of
     /// intermediate queries. Resolution policy remains identical to public lineage.
     pub(crate) fn without_source_queries(mut self) -> Self {
-        self.context.include_source_queries = false;
+        // a lineage made by `for_query` is the only holder of its context
+        if let Some(context) = Rc::get_mut(&mut self.context) {
+            context.include_source_queries = false;
+        }
         self
     }
 
@@ -1344,7 +1406,7 @@ impl<'a> ScopedLineage<'a> {
             }
         }
         Self {
-            context,
+            context: Rc::new(context),
             root,
             ctes,
             dialect: Some(dialect),

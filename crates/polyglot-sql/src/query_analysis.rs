@@ -595,6 +595,9 @@ impl AnalysisSchemaInfo {
 }
 
 struct NullabilityContext<'a> {
+    /// The scopes of the query indexed once; the lineage of each scope reads from it.
+    shared_lineage: std::cell::OnceCell<crate::lineage::SharedLineage<'a>>,
+    root: &'a Scope,
     output_types: RefCell<crate::optimizer::set_operation_types::OutputResolver>,
     schema: Option<&'a AnalysisSchemaInfo>,
     mapping_schema: Option<&'a MappingSchema>,
@@ -626,6 +629,8 @@ impl<'a> NullabilityContext<'a> {
         uncertain_columns: &'a HashMap<(usize, usize), ReferenceConfidence>,
     ) -> Self {
         let mut context = Self {
+            shared_lineage: std::cell::OnceCell::new(),
+            root: scope,
             output_types: RefCell::new(crate::optimizer::set_operation_types::OutputResolver::new(
                 dialect,
             )),
@@ -1069,14 +1074,20 @@ fn projection_facts_for_query(
             .resolve(expression)
     });
 
-    // All projections of this scope are computed together. Release its lineage
-    // before visiting the next branch instead of retaining every UNION prefix.
-    let prepared = ScopedLineage::new(
-        scope.clone(),
-        &[],
-        dialect,
-        nullability_context.mapping_schema.map(|s| s as &dyn Schema),
-    );
+    // All projections of this scope are computed together, from the query's scopes indexed once: a copy of each
+    // branch's scope would copy every branch below it.
+    let prepared = nullability_context
+        .shared_lineage
+        .get_or_init(|| {
+            crate::lineage::SharedLineage::new(
+                nullability_context.root,
+                dialect,
+                nullability_context.mapping_schema.map(|s| s as &dyn Schema),
+            )
+        })
+        .of(scope)
+        // only the query's own scope and the branches of its set operations are asked for
+        .expect("a scope of the analysed query");
     expressions
         .iter()
         .enumerate()
